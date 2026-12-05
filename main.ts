@@ -1,40 +1,13 @@
-// Undervisited Radar — rank the next Roblox breakout.
-//
-// Reads one snapshot from /input/<id>.in and writes {"ranked": [...]} to
-// /output/<id>.out. Self-contained, no dependencies, deterministic.
-//
-// Model (calibrated on the 12 public practice snapshots):
-//   * Only games with visits < 25,000 are eligible; games older than 60 days
-//     never broke out in any practice snapshot, so they are excluded.
-//   * Level L = median of the last 5 daily visits (robust to one-day spikes);
-//     for games with fewer than 3 non-zero days L is the mean of the non-zero days.
-//   * Growth r = log-linear slope of daily visits over the whole window,
-//     r1/r2 = the same slope over the first/second half. Real growers rise
-//     steadily in both halves; one-day spikes rise only in the second half.
-//   * Score = 1.5*ln(L) + 12*r + 8*r1 + 5*r2 + 4*favRate - ln(need)
-//             - 0.5*spike - 3*max(0, r2-r1) - 2*max(0, age-40)/20
-//     where need = 100000 - visits and spike = ln(max/median daily).
-//   * Pick the top-scoring games with score >= 0.5 (at most 10).
-//   * Week gate: if fewer than 8% of eligible young games are growing
-//     (r > 0.08), the week is too weak for any breakout — answer empty.
-//     In the practice set this separates the no-breakout weeks from the
-//     quiet weeks that still produced breakouts.
+import * as fs from "fs";
+import * as path from "path";
 
-import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
-import { join, basename } from "node:path";
-
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? "/input";
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-
-const MAX_AGE = 60;
-const ELIGIBLE_VISITS = 25000;
-const TARGET_VISITS = 100000;
-const THRESHOLD = 0.5;
-const MAX_PICKS = 10;
-const GROW_SHARE_GATE = 0.08;
+const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 
 type Game = {
   id: string;
+  name?: string;
+  creator?: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
@@ -42,151 +15,212 @@ type Game = {
   daily_visits: number[];
 };
 
-function num(v: unknown, fallback: number): number {
-  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
-}
-
-function median(values: number[]): number {
+function medianOf(values: number[]): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  if (sorted.length % 2 === 1) return sorted[mid];
+  return (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-// Log-linear slope of log(value) against day index, using only positive days.
-// Returns 0 when fewer than two positive days exist.
-function logSlope(daily: number[], lo: number, hi: number): number {
-  const pts: Array<[number, number]> = [];
-  for (let i = lo; i < hi && i < daily.length; i++) {
-    if (daily[i] > 0) pts.push([i, Math.log(daily[i])]);
+// Least-squares slope of ln(value) against day index, using only days
+// with value > 0 in [start, end). Returns 0 when fewer than 2 positive
+// points exist or the denominator is 0.
+function logLinearSlope(values: number[], start: number, end: number): number {
+  let n = 0;
+  let sx = 0;
+  let sy = 0;
+  let sxx = 0;
+  let sxy = 0;
+  for (let d = start; d < end; d++) {
+    const v = values[d];
+    if (v === undefined || v <= 0) continue;
+    const y = Math.log(v);
+    n += 1;
+    sx += d;
+    sy += y;
+    sxx += d * d;
+    sxy += d * y;
   }
-  if (pts.length < 2) return 0;
-  let sx = 0, sy = 0, sxx = 0, sxy = 0;
-  for (const [x, y] of pts) { sx += x; sy += y; sxx += x * x; sxy += x * y; }
-  const n = pts.length;
-  const den = n * sxx - sx * sx;
-  if (den === 0) return 0;
-  return (n * sxy - sx * sy) / den;
+  if (n < 2) return 0;
+  const denom = n * sxx - sx * sx;
+  if (denom === 0) return 0;
+  return (n * sxy - sx * sy) / denom;
 }
 
-// Whole-window growth rate, or 0 for games with fewer than 3 non-zero days
-// (too little history to estimate a slope).
-function growthRate(g: Game): number {
-  const nonZero = g.daily_visits.filter((v) => v > 0).length;
-  if (nonZero < 3) return 0;
-  return logSlope(g.daily_visits, 0, g.daily_visits.length);
-}
-
-function scoreGame(g: Game): number {
-  const daily = g.daily_visits;
-  const n = daily.length;
-  const nonZero = daily.filter((v) => v > 0);
-  let level: number;
-  let r = 0, r1 = 0, r2 = 0;
-  if (nonZero.length < 3) {
-    // Too little history to estimate growth: a new launch's first days
-    // say nothing about its slope (two points would fake a steep one).
-    level = nonZero.length === 0 ? 0 : nonZero.reduce((a, b) => a + b, 0) / nonZero.length;
-  } else {
-    level = median(daily.slice(-5));
-    const half = Math.floor(n / 2);
-    r = logSlope(daily, 0, n);
-    r1 = logSlope(daily, 0, half);
-    r2 = logSlope(daily, half, n);
-  }
-  const med = median(daily);
-  const spike = Math.max(0, Math.log(Math.max(...daily, 1) / Math.max(med, 1)));
-  const need = TARGET_VISITS - g.visits;
-  const favRate = g.favorites / Math.max(g.visits, 1);
-  const agePenalty = Math.max(0, g.days_since_release - 40) / 20;
-  return (
-    1.5 * Math.log(Math.max(level, 1)) +
-    12 * r +
-    8 * r1 +
-    5 * r2 +
-    4 * favRate -
-    Math.log(Math.max(need, 1)) -
-    0.5 * spike -
-    3 * Math.max(0, r2 - r1) -
-    2 * agePenalty
-  );
-}
-
-function rankGames(games: Game[]): string[] {
-  const eligible = games.filter(
-    (g) => typeof g.id === "string" && g.visits < ELIGIBLE_VISITS && g.days_since_release <= MAX_AGE,
-  );
-  if (eligible.length === 0) return [];
-  const growing = eligible.filter((g) => growthRate(g) > 0.08).length;
-  const growShare = eligible.length === 0 ? 0 : growing / eligible.length;
-  if (growShare < GROW_SHARE_GATE) return [];
-  const scored = eligible.map((g) => ({ id: g.id, s: scoreGame(g) }));
-  scored.sort((a, b) => {
-    if (b.s !== a.s) return b.s - a.s;
-    const na = parseInt(a.id.slice(1), 10);
-    const nb = parseInt(b.id.slice(1), 10);
-    if (na !== nb) return na - nb;
-    return a.id < b.id ? -1 : 1;
-  });
-  return scored.filter((x) => x.s >= THRESHOLD).slice(0, MAX_PICKS).map((x) => x.id);
-}
-
-function parseSnapshot(text: string): Game[] {
-  let data: unknown;
+function writeRanked(id: string, ranked: string[]): void {
   try {
-    data = JSON.parse(text);
+    fs.mkdirSync(outputDir, { recursive: true });
   } catch {
-    return [];
+    return;
   }
-  if (typeof data !== "object" || data === null) return [];
-  const games = (data as { games?: unknown }).games;
-  if (!Array.isArray(games)) return [];
-  const out: Game[] = [];
-  for (const raw of games) {
-    if (typeof raw !== "object" || raw === null) continue;
-    const r = raw as Record<string, unknown>;
-    if (typeof r.id !== "string") continue;
-    const daily = Array.isArray(r.daily_visits)
-      ? (r.daily_visits as unknown[]).map((v) => num(v, 0))
-      : [];
-    out.push({
-      id: r.id,
-      visits: num(r.visits, 0),
-      favorites: num(r.favorites, 0),
-      avg_session_min: num(r.avg_session_min, 0),
-      days_since_release: num(r.days_since_release, 0),
-      daily_visits: daily,
-    });
+  try {
+    fs.writeFileSync(
+      path.join(outputDir, id + ".out"),
+      JSON.stringify({ ranked }) + "\n",
+      "utf8",
+    );
+  } catch {
+    // Exit silently on write failure.
   }
-  return out;
 }
 
 function main(): void {
-  let entries: string[] = [];
+  let entries: string[];
   try {
-    entries = readdirSync(INPUT_DIR);
+    entries = fs.readdirSync(inputDir);
   } catch {
     return;
   }
   const inFiles = entries.filter((f) => f.endsWith(".in")).sort();
   if (inFiles.length === 0) return;
-  const inFile = inFiles[0];
-  const caseId = basename(inFile, ".in");
-  let ranked: string[] = [];
+
+  const fileName = inFiles[0];
+  const id = fileName.slice(0, -".in".length);
+
+  let raw: string;
   try {
-    const text = readFileSync(join(INPUT_DIR, inFile), "utf8");
-    ranked = rankGames(parseSnapshot(text));
+    raw = fs.readFileSync(path.join(inputDir, fileName), "utf8");
   } catch {
-    ranked = [];
-  }
-  try {
-    mkdirSync(OUTPUT_DIR, { recursive: true });
-  } catch {
-    // If the output directory cannot be created there is nowhere to write.
+    writeRanked(id, []);
     return;
   }
-  if (!existsSync(OUTPUT_DIR)) return;
-  writeFileSync(join(OUTPUT_DIR, `${caseId}.out`), JSON.stringify({ ranked }) + "\n", "utf8");
+
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    writeRanked(id, []);
+    return;
+  }
+
+  const games = (data as { games?: unknown }).games;
+  if (!Array.isArray(games)) {
+    writeRanked(id, []);
+    return;
+  }
+
+  const parsed: Game[] = [];
+  for (const g of games as Array<Record<string, unknown>>) {
+    if (g === null || typeof g !== "object") continue;
+    const daily = Array.isArray(g.daily_visits)
+      ? (g.daily_visits as unknown[]).map((v) => (typeof v === "number" ? v : 0))
+      : [];
+    parsed.push({
+      id: typeof g.id === "string" ? g.id : "",
+      visits: typeof g.visits === "number" ? g.visits : 0,
+      favorites: typeof g.favorites === "number" ? g.favorites : 0,
+      avg_session_min: typeof g.avg_session_min === "number" ? g.avg_session_min : 0,
+      days_since_release: typeof g.days_since_release === "number" ? g.days_since_release : 0,
+      daily_visits: daily,
+    });
+  }
+
+  // 2. Platform drift over all games (including visits >= 25000).
+  let nDays = 0;
+  for (const g of parsed) nDays = Math.max(nDays, g.daily_visits.length);
+  const totals: number[] = new Array<number>(nDays).fill(0);
+  for (const g of parsed) {
+    for (let d = 0; d < g.daily_visits.length; d++) {
+      totals[d] += g.daily_visits[d];
+    }
+  }
+  const drift = logLinearSlope(totals, 0, nDays);
+  if (drift < 0.01) {
+    writeRanked(id, []);
+    return;
+  }
+
+  // 3. Eligibility.
+  const eligible = parsed.filter(
+    (g) => typeof g.id === "string" && g.visits < 25000 && g.days_since_release <= 60,
+  );
+  if (eligible.length === 0) {
+    writeRanked(id, []);
+    return;
+  }
+
+  // 4. Week gate on whole-window growth rate.
+  let fastCount = 0;
+  for (const g of eligible) {
+    const nz = g.daily_visits.filter((v) => v > 0).length;
+    const growth = nz < 3 ? 0 : logLinearSlope(g.daily_visits, 0, g.daily_visits.length);
+    if (growth > 0.08) fastCount += 1;
+  }
+  if (fastCount / eligible.length < 0.08) {
+    writeRanked(id, []);
+    return;
+  }
+
+  // 5. Score each eligible game.
+  type Scored = { id: string; score: number };
+  const scored: Scored[] = [];
+  for (const g of eligible) {
+    const daily = g.daily_visits;
+    const n = daily.length;
+    const nz = daily.filter((v) => v > 0).length;
+
+    let level: number;
+    if (nz >= 3) {
+      level = medianOf(daily.slice(-5));
+    } else {
+      const nonzero = daily.filter((v) => v > 0);
+      level = nonzero.length === 0 ? 0 : nonzero.reduce((a, b) => a + b, 0) / nonzero.length;
+    }
+
+    let r = 0;
+    let r1 = 0;
+    let r2 = 0;
+    if (nz >= 3) {
+      r = logLinearSlope(daily, 0, n);
+      const half = Math.floor(n / 2);
+      r1 = logLinearSlope(daily, 0, half);
+      r2 = logLinearSlope(daily, half, n);
+    }
+
+    const rC = Math.min(r, 0.22);
+    const r1C = Math.min(r1, 0.22);
+    const r2C = Math.min(r2, 0.22);
+
+    const med = medianOf(daily);
+    const maxDaily = daily.length === 0 ? 0 : Math.max(...daily);
+    const spike = Math.max(0, Math.log(Math.max(maxDaily, 1) / Math.max(med, 1)));
+
+    const need = 100000 - g.visits;
+    const favRate = g.favorites / Math.max(g.visits, 1);
+    const agePenalty = Math.max(0, g.days_since_release - 40) / 20;
+
+    const score =
+      1.5 * Math.log(Math.max(level, 1)) +
+      12 * rC +
+      8 * r1C +
+      5 * r2C +
+      4 * favRate -
+      Math.log(Math.max(need, 1)) -
+      0.5 * spike -
+      3 * Math.max(0, r2C - r1C) -
+      2 * agePenalty;
+
+    scored.push({ id: g.id, score });
+  }
+
+  // 6. Sort by score desc, then numeric id asc, then id lexicographic.
+  scored.sort((a, b) => {
+    if (a.score !== b.score) return b.score - a.score;
+    const na = parseInt(a.id.slice(1), 10);
+    const nb = parseInt(b.id.slice(1), 10);
+    if (!Number.isNaN(na) && !Number.isNaN(nb) && na !== nb) return na - nb;
+    if (a.id < b.id) return -1;
+    if (a.id > b.id) return 1;
+    return 0;
+  });
+
+  const ranked = scored
+    .filter((s) => s.score >= 0.5)
+    .slice(0, 10)
+    .map((s) => s.id);
+
+  writeRanked(id, ranked);
 }
 
 main();
